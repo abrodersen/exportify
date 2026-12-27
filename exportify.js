@@ -27,17 +27,25 @@ const utils = {
 	// Promise returned by the fetch to get a second Promise that has the actual data in it!
 	// https://developer.mozilla.org/en-US/docs/Web/API/Fetch_API/Using_Fetch
 	// https://eloquentjavascript.net/11_async.html
-	async apiCall(url, delay=0, bad_gateway_retries=2, silent=false) {
+	async apiCall(url, delay=0, bad_gateway_retries=2, silent=false, rate_limit_retries=5) {
 		await new Promise(r => setTimeout(r, delay)) // JavaScript equivalent of sleep(delay), to stay under rate limits ;)
 		let response = await fetch(url, { headers: { 'Authorization': 'Bearer ' + localStorage.getItem('access_token')} })
 		if (response.ok) { return response.json() }
 		else if (response.status == 401) { location = location.href.split('#')[0] } // Return to home page after auth token expiry
 		else if (response.status == 429) {
-			//if (!error.innerHTML.includes("fa-bolt")) { error.innerHTML += '<p><i class="fa fa-bolt" style="font-size: 50px; margin-bottom: 20px">\
-			//	</i></p><p>Exportify has encountered <a target="_blank" href="https://developer.spotify.com/documentation/web-api/concepts/rate-limits">\
-			//	rate limiting</a> while querying endpoint ' + url.split('?')[0] + '!<br/>Don\'t worry: Automatic backoff is implemented, and your data is \
-			//	still downloading. But <a href="https://github.com/pavelkomarov/exportify/issues">I would be interested to hear about this.</a></p><br/>' }
-			return utils.apiCall(url, response.headers.get('Retry-After')*1000, bad_gateway_retries, silent) } // API Rate-limiting encountered, so tail-call replacement request on a delay
+			if (silent) { return } // Optional metadata shouldn't block the export
+			let body = await response.json().catch(() => ({}))
+			let retryAfter = Number(response.headers.get('Retry-After'))
+			let waitSeconds = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : null
+			if (body?.error?.reason == 'QUOTA_EXCEEDED') {
+				throw new Error('Spotify API quota exceeded.' + (waitSeconds ? ' Try again in about ' + Math.ceil(waitSeconds) + ' seconds.' : ' Try again later.'))
+			}
+			if (rate_limit_retries <= 0 || (waitSeconds && waitSeconds > 120)) {
+				throw new Error('Spotify API rate limit exceeded.' + (waitSeconds ? ' Try again in about ' + Math.ceil(waitSeconds) + ' seconds.' : ' Please try again later.'))
+			}
+			// Retry-After is not always readable from browser JS because of CORS, so fall back to exponential backoff.
+			let backoffSeconds = waitSeconds ?? 2 ** (5 - rate_limit_retries)
+			return utils.apiCall(url, backoffSeconds*1000 + Math.floor(Math.random()*500), bad_gateway_retries, silent, rate_limit_retries-1) } // API Rate-limiting encountered, so tail-call replacement request on a delay
 		else if (response.status == 502 && bad_gateway_retries > 0) {
 			if (!silent && !error.innerHTML.includes("fa-bolt")) { error.innerHTML += '<p><i class="fa fa-bolt" style="font-size: 50px; margin-bottom: 20px">\
 				</i></p><p>Exportify has encountered a <a target="_blank" href="https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Status/502">\
