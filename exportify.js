@@ -27,7 +27,7 @@ const utils = {
 	// Promise returned by the fetch to get a second Promise that has the actual data in it!
 	// https://developer.mozilla.org/en-US/docs/Web/API/Fetch_API/Using_Fetch
 	// https://eloquentjavascript.net/11_async.html
-	async apiCall(url, delay=0, bad_gateway_retries=2) {
+	async apiCall(url, delay=0, bad_gateway_retries=2, silent=false) {
 		await new Promise(r => setTimeout(r, delay)) // JavaScript equivalent of sleep(delay), to stay under rate limits ;)
 		let response = await fetch(url, { headers: { 'Authorization': 'Bearer ' + localStorage.getItem('access_token')} })
 		if (response.ok) { return response.json() }
@@ -37,14 +37,14 @@ const utils = {
 			//	</i></p><p>Exportify has encountered <a target="_blank" href="https://developer.spotify.com/documentation/web-api/concepts/rate-limits">\
 			//	rate limiting</a> while querying endpoint ' + url.split('?')[0] + '!<br/>Don\'t worry: Automatic backoff is implemented, and your data is \
 			//	still downloading. But <a href="https://github.com/pavelkomarov/exportify/issues">I would be interested to hear about this.</a></p><br/>' }
-			return utils.apiCall(url, response.headers.get('Retry-After')*1000) } // API Rate-limiting encountered, so tail-call replacement request on a delay
+			return utils.apiCall(url, response.headers.get('Retry-After')*1000, bad_gateway_retries, silent) } // API Rate-limiting encountered, so tail-call replacement request on a delay
 		else if (response.status == 502 && bad_gateway_retries > 0) {
-			if (!error.innerHTML.includes("fa-bolt")) { error.innerHTML += '<p><i class="fa fa-bolt" style="font-size: 50px; margin-bottom: 20px">\
+			if (!silent && !error.innerHTML.includes("fa-bolt")) { error.innerHTML += '<p><i class="fa fa-bolt" style="font-size: 50px; margin-bottom: 20px">\
 				</i></p><p>Exportify has encountered a <a target="_blank" href="https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Status/502">\
 				bad gateway</a> while querying endpoint ' + url.split('?')[0] + '!<br/>Retries are implemented, so your download may still succeed. \
 				But <a href="https://github.com/pavelkomarov/exportify/issues">I would be interested to hear about this.</a></p><br/>' }
-            return utils.apiCall(url, (3-bad_gateway_retries)*1000, bad_gateway_retries-1) }
-		else { error.innerHTML = "The server returned an HTTP " + response.status + " response.<br/>" } // the caller will fail
+            return utils.apiCall(url, (3-bad_gateway_retries)*1000, bad_gateway_retries-1, silent) }
+		else { if (!silent) { error.innerHTML = "The server returned an HTTP " + response.status + " response.<br/>" } } // the caller will fail
 	},
 
 	// Logging out of Spotify is much like logging in: You have to navigate to a certain url. But unlike logging in, there is
@@ -71,7 +71,7 @@ class PlaylistTable extends React.Component {
 		// fake a playlist-like structure for the liked songs, so it plays well with the rest of the code
 		let liked_songs = {name: "Liked Songs", id: "liked_songs", external_urls: {spotify: "https://open.spotify.com/collection/tracks"},
 			images:[{url: "liked_songs.jpeg"}], owner: {id: user.id, external_urls: {spotify: user.external_urls.spotify}},
-			tracks: {total: library.total, href: "https://api.spotify.com/v1/me/tracks"}}
+			items: {total: library.total, href: "https://api.spotify.com/v1/me/tracks"}}
 
 		// fake a playlist-like structure for saved albums, except we have to fetch all now to count tracks, and there is no href
 		let response = await utils.apiCall("https://api.spotify.com/v1/me/albums?limit=50&offset=0")
@@ -82,14 +82,14 @@ class PlaylistTable extends React.Component {
 		albums = (await Promise.all(albums)).flat() // flatten list of lists into just a list
 		let songs = [], record_labels = {} // save record labels too, so csvData doesn't have to query albums again
 		for (let a of albums.filter(Boolean)) {
-			record_labels[a.album.id] = a.album.label
+			record_labels[a.album.id] = a.album.label ?? ''
 			for (let tracks = a.album.tracks; tracks; tracks = tracks.next && await utils.apiCall(tracks.next)) { // if there is a tracks.next, follow it
 				songs.push(...tracks.items.map(track => ({id: track.id, added_at: a.added_at}))) // added_at is when the album was saved
 			}
 		}
 		let saved_albums = {name: "Saved Albums", id: "saved_albums", external_urls: {spotify: "https://open.spotify.com/collection/albums"},
 			images:[{url: "saved_albums.png"}], owner: {id: user.id, external_urls: {spotify: user.external_urls.spotify}},
-			tracks: {total: songs.length}, songs: songs, record_labels: record_labels}
+			items: {total: songs.length}, songs: songs, record_labels: record_labels}
 		let playlists = [[liked_songs, saved_albums]] // double list so .flat() flattens everything right
 
 		// Compose a list of all the user's playlists by querying the playlists endpoint. Their total number of playlists
@@ -100,7 +100,7 @@ class PlaylistTable extends React.Component {
 		for (let offset = 50; offset < response.total; offset += 50) {
 			playlists.push(utils.apiCall("https://api.spotify.com/v1/me/playlists?limit=50&offset=" + offset, 2*offset-100).then(response => response.items))
 		}
-		playlists = (await Promise.all(playlists)).flat() // flatten list of lists into just a list
+		playlists = (await Promise.all(playlists)).flat().filter(Boolean).map(p => ({...p, items: p.items ?? p.tracks ?? {total: 0}})) // flatten list of lists into just a list; Spotify renamed tracks -> items
 
 		//add info to this Component's state. Use setState() so render() gets called again.
 		this.setState({ playlists: playlists })
@@ -122,8 +122,8 @@ class PlaylistTable extends React.Component {
 			if (column == "Name") { return p.name } else if (column == "Owner") { return p.owner.id } }
 		this.setState({ playlists: this.state.playlists.sort((a, b) => // make sure to use setState() so React reacts! Calling render() doesn't cut the mustard.	
 			arrow.className.endsWith("desc") ? // figure out whether we're ascending or descending
-				column == "Tracks" ? a.tracks.total - b.tracks.total : field(a).localeCompare(field(b)) : // for numeric column, just use the difference to get a + or - number
-				column == "Tracks" ? b.tracks.total - a.tracks.total : field(b).localeCompare(field(a))) }) // for string columns, use something fancier to handle capitals and such
+				column == "Tracks" ? a.items.total - b.items.total : field(a).localeCompare(field(b)) : // for numeric column, just use the difference to get a + or - number
+				column == "Tracks" ? b.items.total - a.items.total : field(b).localeCompare(field(a))) }) // for string columns, use something fancier to handle capitals and such
 	}
 
 	// createElement is a legacy API https://react.dev/reference/react/createElement, but I like it better than JSX at the moment
@@ -154,7 +154,7 @@ class PlaylistTable extends React.Component {
 									React.createElement("img", { src: playlist.images?.length > 0 ? playlist.images[0].url : "https://placehold.co/30?text=blank", style: { width: "30px", height: "30px" }})),
 								React.createElement("td", null, React.createElement("a", { href: playlist.external_urls.spotify }, playlist.name)),
 								React.createElement("td", null, React.createElement("a", { href: playlist.owner.external_urls.spotify }, playlist.owner.id)),
-								React.createElement("td", null, playlist.tracks.total),
+								React.createElement("td", null, playlist.items.total),
 								React.createElement("td", { className: "text-right" },
 									React.createElement("button", { className: "btn btn-default btn-xs btn-success", id: "export" + i, onClick: () => PlaylistExporter.export(this.state.playlists[i], i) },
 										React.createElement("i", { className: "fa fa-download" }) /* download icon */, " Export")))))))
@@ -216,13 +216,13 @@ let PlaylistExporter = {
 
 		// Make asynchronous API calls for `increment` songs at a time, and put the results (all Promises) in a list.
 		let requests = []
-		if (playlist.id == "saved_albums") for (let offset = 0; offset < playlist.tracks.total; offset += increment) {
+		if (playlist.id == "saved_albums") for (let offset = 0; offset < playlist.items.total; offset += increment) {
 			let chunk = playlist.songs.slice(offset, offset+increment) // tracks known, but we want more details, and saved albums have no href to page through
 			requests.push(utils.apiCall("https://api.spotify.com/v1/tracks?ids=" + chunk.map(s => s.id).join(','), (offset/increment)*100).then(
 				response => ({ items: response.tracks.map((track, i) => ({ track: track, added_at: chunk[i].added_at })) })))
 		}
-		else for (let offset = 0; offset < playlist.tracks.total; offset += increment) {
-			requests.push(utils.apiCall(playlist.tracks.href + '?offset=' + offset + '&limit=' + increment, (offset/increment)*100)) // I'm spacing requests by 100ms regardless of increment.
+		else for (let offset = 0; offset < playlist.items.total; offset += increment) {
+			requests.push(utils.apiCall(playlist.items.href + '?offset=' + offset + '&limit=' + increment, (offset/increment)*100)) // I'm spacing requests by 100ms regardless of increment.
 		}
 		// "returns a single Promise that resolves when all of the promises passed as an iterable have resolved"
 		// https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Promise/all
@@ -231,17 +231,18 @@ let PlaylistExporter = {
 		let data_promise = Promise.all(requests).then(responses => { // Gather all the data from the responses in a table.
 			return responses.map(response => { // apply to all responses
 				return response.items.map(song => { // apply to all songs in each response
+					let track = song?.item ?? song?.track // Spotify renamed playlist item field track -> item
 					// Safety check! If there are artists/album listed and they have non-null identifier, add them to the sets
-					song.track?.artists?.forEach(a => { if (a && a.id) { artist_ids.add(a.id) } })
-					if (song.track?.album && song.track.album.id) { album_ids.add(song.track.album.id) }
+					track?.artists?.forEach(a => { if (a && a.id) { artist_ids.add(a.id) } })
+					if (track?.album && track.album.id) { album_ids.add(track.album.id) }
 					// Commas in various fields can throw off csv, so surround with quotes. Quotes are escaped by doubling "".
 					// For robustness to missing data, null-checking question marks abound. Artists are separated with
 					// semicolons so commas can be preserved in their names without confusion.
-					return ['"'+song.track?.artists?.map(artist => { return artist?.id }).join(',')+'"', song.track?.album?.id, song.track?.uri,
-						song.track?.external_ids?.isrc, '"'+song.track?.name?.replace(/"/g,'""')+'"', '"'+song.track?.album?.name?.replace(/"/g,'""')+'"',
-						'"'+song.track?.artists?.map(artist => { return artist?.name?.replace(/"/g,'""').replace(/;/g,'') }).join(';')+'"',
-						song.track?.album?.release_date, song.track?.duration_ms, song.track?.popularity, song.track?.explicit,
-						song.added_by?.id ?? playlist.owner.id, song.added_at]
+					return ['"'+track?.artists?.map(artist => { return artist?.id }).join(',')+'"', track?.album?.id, track?.uri,
+						track?.external_ids?.isrc, '"'+track?.name?.replace(/"/g,'""')+'"', '"'+track?.album?.name?.replace(/"/g,'""')+'"',
+						'"'+track?.artists?.map(artist => { return artist?.name?.replace(/"/g,'""').replace(/;/g,'') }).join(';')+'"',
+						track?.album?.release_date, track?.duration_ms, track?.popularity, track?.explicit,
+						song?.added_by?.id ?? playlist.owner.id, song?.added_at]
 				})
 			})
 		})
@@ -256,7 +257,7 @@ let PlaylistExporter = {
 			return Promise.all(artists_promises).then(responses => {
 				let artist_genres = {} // build a dictionary, rather than a table
 				responses.forEach(response => response.artists.forEach(
-					artist => { if (artist) {artist_genres[artist.id] = artist.genres.join(',')} } )) // these are the artists who had ids before, but it's still possible they aren't in the genre database
+					artist => { if (artist) {artist_genres[artist.id] = artist.genres?.join(',') ?? ''} } )) // these are the artists who had ids before, but it's still possible they aren't in the genre database
 				return artist_genres
 			})
 		})
@@ -271,25 +272,30 @@ let PlaylistExporter = {
 			return Promise.all(album_promises).then(responses => {
 				let record_labels = {} // analogous to genres
 				responses.forEach(response => response.albums.forEach(
-					album => { if (album) { record_labels[album.id] = album.label } } ))
+					album => { if (album) { record_labels[album.id] = album.label ?? '' } } ))
 				return record_labels
 			})
 		})
 
-		// Make queries for song audio features, 100 songs at a time.
+		// Make queries for song audio features, 100 songs at a time. Audio features are not
+		// available to all Spotify app tiers, so leave those columns blank if the call fails.
 		let features_promise = Promise.all([data_promise, genre_promise, album_promise]).then(values => {
 			let data = values[0]
 			let songs_promises = data.map((chunk, i) => { // remember data is an array of arrays, each subarray 100 tracks
-				let ids = chunk.map(song => song[2]?.split(':')[2]).join(',') // the id lives in the third position, at the end of spotify:track:id
-				return utils.apiCall('https://api.spotify.com/v1/audio-features?ids='+ids, 100*i)
+				let ids = chunk.map(song => song[2]?.split(':')[2]).filter(Boolean).join(',') // the id lives in the third position, at the end of spotify:track:id
+				if (!ids) { return Promise.resolve(null) }
+				return utils.apiCall('https://api.spotify.com/v1/audio-features?ids='+ids, 100*i, 2, true)
 			})
 			return Promise.all(songs_promises).then(responses => {
-				return responses.map(response => { // for each response
-					return response?.audio_features?.map(feats => {
-						return [feats?.danceability, feats?.energy, feats?.key, feats?.loudness, feats?.mode,
-							feats?.speechiness, feats?.acousticness, feats?.instrumentalness, feats?.liveness, feats?.valence,
-							feats?.tempo, feats?.time_signature] // Safety-checking question marks
-					})
+				return responses.map((response, i) => { // for each response
+					if (response?.audio_features) {
+						return response.audio_features.map(feats => {
+							return [feats?.danceability, feats?.energy, feats?.key, feats?.loudness, feats?.mode,
+								feats?.speechiness, feats?.acousticness, feats?.instrumentalness, feats?.liveness, feats?.valence,
+								feats?.tempo, feats?.time_signature] // Safety-checking question marks
+						})
+					}
+					return data[i].map(() => Array(12).fill(''))
 				})
 			})
 		})
@@ -305,7 +311,7 @@ let PlaylistExporter = {
 				row.push('"'+Array.from(deduplicated_genres).filter(x => x != "").join(",")+'"') // remove empty strings
 				// add album details
 				let album_id = row.shift()
-				row.push('"'+record_labels[album_id]+'"')
+				row.push('"'+ (record_labels[album_id] ?? '') +'"')
 			})
 			// add features
 			features = features.flat() // get rid of the batch dimension (only 100 songs per call)
